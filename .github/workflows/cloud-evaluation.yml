@@ -1,0 +1,103 @@
+name: Cloud playing-strength and CPU evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      deals:
+        description: Paired fixed-landlord deals (two games per deal)
+        default: '500'
+        required: true
+      mixed_deals:
+        description: Mixed-partner deals (four games per deal)
+        default: '60'
+        required: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: hdppppppp/doudizhu
+          ref: b7aa584451fa3334634c62a44fbc74e5fd78878a
+          path: baseline
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: baseline/backend/package-lock.json
+      - name: Build the pinned current rules backend in cloud
+        working-directory: baseline/backend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Load the already-tested released image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download cpu-337572362aaf-1-1 --pattern hyperdou-cpu-linux-amd64.tar.gz --dir /tmp/image
+          printf '%s  %s\n' 95e800da0342ac4fe62809a87db44bfaa721013068f5421ab2e7c72086f50f9e \
+            /tmp/image/hyperdou-cpu-linux-amd64.tar.gz | sha256sum -c -
+          gzip -dc /tmp/image/hyperdou-cpu-linux-amd64.tar.gz | docker load
+          docker build -f cloud-eval/Dockerfile -t hyperdou-evaluation .
+      - name: Paired strength and mixed-partner matches (whole container 2 CPU / 2 GiB)
+        env:
+          DEALS: ${{ inputs.deals }}
+          MIXED_DEALS: ${{ inputs.mixed_deals }}
+        run: |
+          [[ "$DEALS" =~ ^[0-9]+$ ]] && [[ "$MIXED_DEALS" =~ ^[0-9]+$ ]]
+          test "$DEALS" -ge 10 && test "$DEALS" -le 2000
+          test "$MIXED_DEALS" -ge 1 && test "$MIXED_DEALS" -le 200
+          mkdir -p results
+          chmod 777 results
+          docker run --rm --network none --cpus 2 --memory 2g --memory-swap 2g \
+            --read-only --tmpfs /tmp:size=64m,mode=1777 --pids-limit 128 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/results:/out" hyperdou-evaluation \
+            --deals "$DEALS" --mixed-deals "$MIXED_DEALS" 2>&1 | tee results/match-log.txt
+      - name: Start the unmodified released HTTP service
+        run: |
+          docker run -d --name evaluation-http --cpus 2 --memory 2g --memory-swap 2g \
+            --read-only --tmpfs /tmp:size=64m,mode=1777 --pids-limit 128 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -e AI_API_KEY=evaluation-only -p 127.0.0.1:8000:8000 hyperdou-cpu:latest
+          for attempt in $(seq 1 90); do
+            if curl --silent --fail http://127.0.0.1:8000/healthz > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs evaluation-http
+          exit 1
+      - name: Reference decision checks, overload and 60-second steady test
+        env:
+          AI_API_KEY: evaluation-only
+        run: python3 cloud-eval/http_load.py --out results --soak-seconds 60
+      - name: Collect container evidence
+        if: always()
+        run: |
+          mkdir -p results
+          docker inspect --format '{{json .State}}' evaluation-http > results/container-state.json || true
+          docker stats --no-stream evaluation-http > results/docker-stats.txt || true
+          docker logs evaluation-http > results/http-server.log 2>&1 || true
+          docker rm -f evaluation-http || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cloud-evaluation
+          path: results/
+          retention-days: 14
+      - name: Publish independent evidence without replacing the Docker release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > results/evaluation-source.txt
+          gh release create "eval-${GITHUB_SHA:0:7}-$GITHUB_RUN_NUMBER" --target "$GITHUB_SHA" \
+            --latest=false --title 'HyperDou-Net cloud evaluation' --notes-file results/REPORT.md results/*
