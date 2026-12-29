@@ -1,0 +1,26 @@
+services:
+  hyperdou:
+    image: hyperdou-cpu:latest
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${AI_BIND_ADDRESS:-127.0.0.1}:${AI_PORT:-8000}:8000"
+    environment:
+      AI_API_KEY: "${AI_API_KEY:-}"
+      AI_THREADS: "1"
+      AI_DECISION_TIMEOUT_MS: "5000"
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "2"

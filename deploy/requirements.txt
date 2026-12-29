@@ -1,0 +1,4 @@
+# PyTorch is installed separately from the official CPU-only index.
+numpy==2.3.5
+fastapi==0.170.2
+uvicorn==0.58.0

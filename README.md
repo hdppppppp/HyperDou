@@ -1,5 +1,12 @@
 # HyperDou (`v1.0`) — `HyperDou-Net` & `HyperDou-Max`
 
+> **CPU Docker fork**: download the tested Linux AMD64 image archive from this
+> repository's [Releases](https://github.com/hdppppppp/HyperDou/releases).
+> See [服务器部署说明](deploy/SERVER_README.md). GitHub Actions compiles Rust,
+> includes the pinned pretrained weights, and tests the HTTP service in a
+> 2 CPU / 2 GiB container before publishing. No local dependency installation
+> or model training is needed. The original upstream documentation follows.
+
 **HyperDou** is an open-source, strictly zero-leakage DouDizhu (Fight the Landlord) AI suite built around a **11.6M-parameter (`22.2 MB` BF16)** Field-Temporal Transformer (`FTT-L6`) over a unified 134-action FSM supporting **pure play**, **0/1/2/3 bidding (with spring / anti-spring)**, and **doubling**.
 
 It ships as two tiers totaling **`55.2 MB`** of weights:
