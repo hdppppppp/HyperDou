@@ -1,0 +1,90 @@
+name: CPU capacity limit probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  capacity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Load pinned model image and add benchmark-only incremental server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download cpu-337572362aaf-1-1 --pattern hyperdou-cpu-linux-amd64.tar.gz --dir /tmp/image
+          printf '%s  %s\n' 95e800da0342ac4fe62809a87db44bfaa721013068f5421ab2e7c72086f50f9e \
+            /tmp/image/hyperdou-cpu-linux-amd64.tar.gz | sha256sum -c -
+          gzip -dc /tmp/image/hyperdou-cpu-linux-amd64.tar.gz | docker load
+          docker build -f limit-bench/Dockerfile -t hyperdou-limit .
+          python3 -c 'import os; print("CPU_SET=" + ",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))' >> "$GITHUB_ENV"
+      - name: Compare 1 worker/1 thread, 1 worker/2 threads, 2 workers/1 thread
+        run: |
+          mkdir -p limit-results
+          for config in 1w1t 1w2t 2w1t; do
+            workers=${config:0:1}
+            threads=${config:2:1}
+            docker run -d --name limit-test --cpus 2 --cpuset-cpus "$CPU_SET" \
+              --memory 2g --memory-swap 2g --pids-limit 128 --read-only \
+              --tmpfs /tmp:size=64m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true \
+              -e BENCH_WORKERS="$workers" -e BENCH_THREADS="$threads" \
+              -p 127.0.0.1:8000:8000 hyperdou-limit
+            ready=0
+            for attempt in $(seq 1 90); do
+              if curl --silent --fail http://127.0.0.1:8000/healthz > /dev/null; then ready=1; break; fi
+              sleep 1
+            done
+            test "$ready" -eq 1 || { docker logs limit-test; exit 1; }
+            python3 limit-bench/drive.py --mode profile --label "$config" | tee "limit-results/$config.log"
+            docker inspect --format '{{json .State}}' limit-test > "limit-results/$config-container.json"
+            docker logs limit-test > "limit-results/$config-server.log" 2>&1
+            docker rm -f limit-test
+          done
+          python3 limit-bench/drive.py --mode report
+      - name: Sustain best configuration and test paced one-human/two-bot tables
+        run: |
+          workers=$(python3 -c 'import json; print(json.load(open("limit-results/best.json"))["workers"])')
+          threads=$(python3 -c 'import json; print(json.load(open("limit-results/best.json"))["threads"])')
+          label=$(python3 -c 'import json; print(json.load(open("limit-results/best.json"))["label"])')
+          docker run -d --name limit-test --cpus 2 --cpuset-cpus "$CPU_SET" \
+            --memory 2g --memory-swap 2g --pids-limit 128 --read-only \
+            --tmpfs /tmp:size=64m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true \
+            -e BENCH_WORKERS="$workers" -e BENCH_THREADS="$threads" \
+            -p 127.0.0.1:8000:8000 hyperdou-limit
+          ready=0
+          for attempt in $(seq 1 90); do
+            if curl --silent --fail http://127.0.0.1:8000/healthz > /dev/null; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" -eq 1 || { docker logs limit-test; exit 1; }
+          python3 limit-bench/drive.py --mode extended --label "$label" | tee limit-results/extended.log
+          python3 limit-bench/drive.py --mode report
+      - name: Collect process and resource evidence
+        if: always()
+        run: |
+          mkdir -p limit-results
+          docker logs limit-test > limit-results/final-server.log 2>&1 || true
+          docker inspect --format '{{json .State}}' limit-test > limit-results/final-container.json || true
+          docker stats --no-stream limit-test > limit-results/final-docker-stats.txt || true
+          docker rm -f limit-test || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cpu-limit-evidence
+          path: limit-results/
+          retention-days: 14
+      - name: Publish capacity evidence without replacing the deployable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > limit-results/source-revision.txt
+          gh release create "limit-${GITHUB_SHA:0:7}-$GITHUB_RUN_NUMBER" --target "$GITHUB_SHA" \
+            --latest=false --title '2 CPU 2 GiB capacity probe' --notes-file limit-results/REPORT.md limit-results/*
